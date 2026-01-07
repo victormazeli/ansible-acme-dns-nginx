@@ -1,0 +1,5 @@
+- name: Setup acme-dns + acme.sh wildcard certs for nginx
+  hosts: vps
+  become: true
+  roles:
+    - tls_acmedns

@@ -1,0 +1,26 @@
+[general]
+listen = "0.0.0.0:53"
+protocol = "both"
+domain = "{{ acmedns_domain }}"
+nsname = "{{ acmedns_nsname }}"
+# IMPORTANT: @ must be replaced with a dot in SOA format
+nsadmin = "{{ acmedns_nsadmin | replace('@', '.') }}"
+debug = false
+
+[database]
+engine = "sqlite3"
+connection = "/var/lib/acme-dns/acme-dns.db"
+
+[api]
+ip = "0.0.0.0"
+port = "{{ acmedns_api_port }}"
+tls = "none"
+disable_registration = false
+use_header = false
+header_name = "X-Forwarded-For"
+corsorigins = ["*"]
+
+[logconfig]
+loglevel = "info"
+logtype = "stdout"
+logformat = "text"

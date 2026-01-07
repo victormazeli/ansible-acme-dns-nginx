@@ -1,0 +1,21 @@
+version: "3.8"
+
+services:
+  acme-dns:
+    image: joohoi/acme-dns:latest
+    container_name: acme-dns
+    restart: unless-stopped
+
+    # acme-dns serves DNS on 53 (UDP + TCP) and exposes an HTTP API (8080).
+    ports:
+      - "{{ acmedns_dns_port }}:53/udp"
+      - "{{ acmedns_dns_port }}:53/tcp"
+      - "{{ acmedns_api_port }}:8080/tcp"
+
+    volumes:
+      # DB + runtime state
+      - ./data:/var/lib/acme-dns
+      # config.cfg must live here
+      - ./config:/etc/acme-dns:ro
+
+    command: ["/usr/local/bin/acme-dns", "-c", "/etc/acme-dns/config.cfg"]

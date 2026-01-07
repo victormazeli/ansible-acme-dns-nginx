@@ -1,0 +1,46 @@
+# --- acme-dns settings ---
+acmedns_domain: "auth.appsyou.de"
+acmedns_nsname: "auth.appsyou.de"
+acmedns_nsadmin: "ops@appsyou.de"
+
+
+acmedns_compose_dir: "/opt/acme-dns"
+acmedns_api_port: 8080
+acmedns_dns_port: 53
+
+# Keep API bound to localhost when acme.sh runs on the same host.
+# If you plan to have multiple consuming VPSs, set to "0.0.0.0:8080" and firewall it.
+acmedns_api_listen: "127.0.0.1:8080"
+
+# --- Firewall (UFW) ---
+enable_ufw: true
+ufw_allow_dns_udp: true
+ufw_allow_api: false
+ufw_api_allow_from:
+  - "0.0.0.0"
+
+# --- acme.sh settings ---
+acme_email: "victor.vic.mazeli@gmail.com"
+acme_server: "letsencrypt"
+
+# Domains to include in a single certificate (SANs).
+acme_domains:
+  - "appsyou.de"
+  - "*.appsyou.de"
+
+# If false: installs everything and registers domains with acme-dns (prints CNAME targets),
+# but does NOT attempt issuance.
+issue_cert_now: true
+
+# --- nginx settings ---
+install_nginx: false
+nginx_package_name: "nginx"
+nginx_service_name: "nginx"
+
+# Keep your existing Nginx cert/key paths
+nginx_ssl_dir: "/etc/letsencrypt/live/appsyou.de-0002"
+nginx_fullchain_path: "/etc/letsencrypt/live/appsyou.de-0002/fullchain.pem"
+nginx_key_path: "/etc/letsencrypt/live/appsyou.de-0002/privkey.pem"
+
+# File permissions so nginx can read the key
+nginx_user: "www-data"

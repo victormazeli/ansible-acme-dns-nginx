@@ -1,0 +1,262 @@
+- name: Check if docker is installed
+  ansible.builtin.command: docker --version
+  register: docker_check
+  ignore_errors: true
+  changed_when: false
+
+- name: Install base packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+      - lsb-release
+      - jq
+      - ufw
+    update_cache: true
+    state: present
+
+# --- Docker install (Ubuntu) ---
+- name: Ensure Docker keyring directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Add Docker GPG key (idempotent)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if [ ! -f /etc/apt/keyrings/docker.gpg ]; then
+      curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+      chmod a+r /etc/apt/keyrings/docker.gpg
+    fi
+  args:
+    executable: /bin/bash
+
+- name: Add Docker apt repository
+  ansible.builtin.shell: |
+    set -euo pipefail
+    ARCH="$(dpkg --print-architecture)"
+    CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+    echo "deb [arch=$ARCH signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $CODENAME stable" > /etc/apt/sources.list.d/docker.list
+  args:
+    executable: /bin/bash
+
+- name: Install Docker Engine + compose plugin
+  ansible.builtin.apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+    update_cache: true
+    state: present
+  when: docker_check.rc != 0
+
+
+- name: Ensure Docker is running
+  ansible.builtin.service:
+    name: docker
+    state: started
+    enabled: true
+
+# --- UFW hardening ---
+- name: Enable UFW (deny incoming by default)
+  community.general.ufw:
+    state: enabled
+    policy: deny
+    direction: incoming
+  when: enable_ufw
+
+- name: Allow SSH
+  community.general.ufw:
+    rule: allow
+    name: OpenSSH
+  when: enable_ufw
+
+- name: Allow DNS (UDP/53) to acme-dns
+  community.general.ufw:
+    rule: allow
+    port: "53"
+    proto: udp
+  when: enable_ufw and ufw_allow_dns_udp
+
+- name: Optionally allow acme-dns API (TCP/8080) from specific sources
+  community.general.ufw:
+    rule: allow
+    port: "8080"
+    proto: tcp
+    from_ip: "{{ item }}"
+  loop: "{{ ufw_api_allow_from }}"
+  when: enable_ufw and ufw_allow_api
+
+# --- acme-dns via Docker Compose ---
+- name: Create acme-dns directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ acmedns_compose_dir }}"
+    - "{{ acmedns_compose_dir }}/data"
+    - "{{ acmedns_compose_dir }}/config"
+
+- name: Render acme-dns config
+  ansible.builtin.template:
+    src: acme-dns-config.cfg.j2
+    dest: "{{ acmedns_compose_dir }}/config/config.cfg"
+    mode: "0644"
+
+- name: Render docker-compose for acme-dns
+  ansible.builtin.template:
+    src: docker-compose.yml.j2
+    dest: "{{ acmedns_compose_dir }}/docker-compose.yml"
+    mode: "0644"
+
+
+- name: Start acme-dns container
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd "{{ acmedns_compose_dir }}"
+    docker-compose up -d
+  args:
+    executable: /bin/bash
+
+- name: Wait for acme-dns API port to be available
+  ansible.builtin.wait_for:
+    host: "127.0.0.1"
+    port: "{{ acmedns_api_port }}"
+    timeout: 60
+
+# - name: Wait for acme-dns API port to be available
+#   ansible.builtin.uri:
+#     url: "http://127.0.0.1:{{ acmedns_api_port }}/health"
+#     method: GET
+#     status_code: 200
+#   register: health_check
+#   retries: 60
+#   delay: 5
+#   until: health_check is succeeded
+#   changed_when: false
+
+
+
+# --- Install Nginx (optional) ---
+- name: Install nginx
+  ansible.builtin.apt:
+    name: "{{ nginx_package_name }}"
+    state: present
+    update_cache: true
+  when: install_nginx
+
+- name: Ensure nginx is running
+  ansible.builtin.service:
+    name: "{{ nginx_service_name }}"
+    state: started
+    enabled: true
+  when: install_nginx
+
+- name: Ensure SSL directory exists
+  ansible.builtin.file:
+    path: "{{ nginx_ssl_dir }}"
+    state: directory
+    mode: "0755"
+
+# --- Install acme.sh ---
+- name: Install acme.sh if missing
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if [ ! -x /root/.acme.sh/acme.sh ]; then
+      curl -fsSL https://get.acme.sh | sh -s email="{{ acme_email }}"
+    fi
+  args:
+    executable: /bin/bash
+
+- name: Configure acme-dns plugin for acme.sh
+  ansible.builtin.copy:
+    dest: /root/.acme.sh/acme-dns.conf
+    mode: "0600"
+    content: |
+      ACME_DNS_API_BASE=http://127.0.0.1:{{ acmedns_api_port }}
+      ACME_DNS_STORAGE_PATH=/root/.acme.sh/acme-dns.json
+
+# --- Register apex domains with acme-dns and print CNAME targets ---
+- name: Build list of apex domains (non-wildcard) from acme_domains
+  ansible.builtin.set_fact:
+    apex_domains: "{{ acme_domains | reject('match','^\\*\\.') | list }}"
+
+- name: Register each apex domain with acme-dns (stored in /root/.acme.sh/acme-dns.json)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    DOMAIN="{{ item }}"
+    STORE="/root/.acme.sh/acme-dns.json"
+    API="http://127.0.0.1:{{ acmedns_api_port }}/register"
+
+    if [ -f "$STORE" ] && jq -e --arg d "$DOMAIN" '.[$d] != null' "$STORE" >/dev/null 2>&1; then
+      echo "already-registered"
+      exit 0
+    fi
+
+    RESP="$(curl -fsSL -X POST "$API")"
+
+    mkdir -p "$(dirname "$STORE")"
+    if [ -f "$STORE" ]; then
+      jq --arg d "$DOMAIN" --argjson v "$RESP" '. + {($d): $v}' "$STORE" > "$STORE.tmp"
+    else
+      jq -n --arg d "$DOMAIN" --argjson v "$RESP" '{($d): $v}' > "$STORE.tmp"
+    fi
+    mv "$STORE.tmp" "$STORE"
+
+    echo "$RESP"
+  args:
+    executable: /bin/bash
+  loop: "{{ apex_domains }}"
+  register: _acmedns_reg
+
+- name: Print Strato CNAME instructions (one-time per apex domain)
+  ansible.builtin.debug:
+    msg: |
+      Add this at Strato DNS for {{ item.item }}:
+        CNAME  _acme-challenge.{{ item.item }}  ->  {{ (item.stdout | from_json).fulldomain if (item.stdout is search('{')) else 'SEE /root/.acme.sh/acme-dns.json' }}
+  loop: "{{ _acmedns_reg.results }}"
+
+# --- Issue cert (optional) ---
+- name: Issue wildcard certificate using acme-dns (will fail until CNAME is set)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    /root/.acme.sh/acme.sh --set-default-ca --server "{{ acme_server }}"
+    /root/.acme.sh/acme.sh --issue --dns dns_acmedns {% for d in acme_domains %}-d "{{ d }}" {% endfor %} --accountemail "{{ acme_email }}"
+  args:
+    executable: /bin/bash
+  when: issue_cert_now
+  register: _issue
+  changed_when: "'Cert success' in _issue.stdout or 'Your cert is in' in _issue.stdout"
+
+# --- Install cert to nginx paths + permissions + reload ---
+- name: Install cert to nginx paths (fullchain + key) and reload nginx
+  ansible.builtin.shell: |
+    set -euo pipefail
+    /root/.acme.sh/acme.sh --install-cert -d "{{ apex_domains[0] }}" \
+      --key-file "{{ nginx_key_path }}" \
+      --fullchain-file "{{ nginx_fullchain_path }}" \
+      --reloadcmd "systemctl reload {{ nginx_service_name }}"
+  args:
+    executable: /bin/bash
+  when: issue_cert_now
+
+- name: Ensure nginx can read the private key
+  ansible.builtin.file:
+    path: "{{ nginx_key_path }}"
+    owner: root
+    group: "{{ nginx_user }}"
+    mode: "0640"
+  when: issue_cert_now
+
+- name: Ensure nginx can read the fullchain
+  ansible.builtin.file:
+    path: "{{ nginx_fullchain_path }}"
+    owner: root
+    group: "{{ nginx_user }}"
+    mode: "0644"
+  when: issue_cert_now
